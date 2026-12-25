@@ -11,6 +11,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from .vendor.pyeloverblik.models import TimeSeries
 from .vendor.pyeloverblik.eloverblik import Eloverblik
+from .data import INCOMPLETE_QUALITIES, cut_at_last_measured_hour, incomplete_hours_by_day
 
 from .const import DOMAIN
 
@@ -30,7 +31,6 @@ MIN_TIME_BETWEEN_UPDATES = timedelta(minutes=60)
 # that day is fetched again on a later update. A day that is still incomplete
 # after INCOMPLETE_GIVE_UP is used as it is, so a gap that is never filled
 # can't stop the statistic.
-INCOMPLETE_QUALITIES = ("A02", "A05")
 INCOMPLETE_GIVE_UP = timedelta(days=7)
 
 
@@ -99,6 +99,7 @@ class HassEloverblik:
         self._metering_point = metering_point
 
         self._day_data = None
+        self._day_partial_hours = None
         self._year_data = None
         self._tariff_data = None
         self._meter_reading_data = None
@@ -117,6 +118,8 @@ class HassEloverblik:
 
     def get_usage_hour(self, hour):
         if self._day_data != None:
+            if self._day_partial_hours is not None and hour > self._day_partial_hours:
+                return None
             try:
                 return round(self._day_data.get_metering_data(hour), 3)
             except IndexError:
@@ -125,6 +128,10 @@ class HassEloverblik:
                 return 0
         else:
             return None
+
+    def get_partial_hours(self):
+        """Hours measured in the latest day, when that day still misses hours."""
+        return self._day_partial_hours
 
     @Throttle(MIN_TIME_BETWEEN_UPDATES)
     def get_hourly_data(self, from_date: datetime, to_date: datetime) -> dict[datetime, TimeSeries]:
@@ -208,12 +215,41 @@ class HassEloverblik:
             return next(iter(days.values()))
         return TimeSeries(404, None, None, "No complete day in the last 8 days yet.")
 
+    def _get_latest_day_including_partial(self) -> TimeSeries:
+        """Latest day, also when it still misses hours, cut at the last measured hour.
+
+        The day can be shown before Eloverblik has all 24 hours, but only the
+        hours that were actually measured are kept, so the placeholder zeros do
+        not reach the sensors or the long term statistics.
+        """
+        raw_data = self._client.get_time_series(self._metering_point,
+                                                from_date=datetime.now()-timedelta(days=8),
+                                                to_date=datetime.now())
+        if raw_data.status != 200:
+            return TimeSeries(raw_data.status, None, None, raw_data.body)
+
+        json_response = json.loads(raw_data.body)
+        days = self._client._parse_result(json_response)
+        measured = incomplete_hours_by_day(json_response)
+
+        dates = [k for k in days if isinstance(k, datetime)]
+        if not dates:
+            if days:
+                # pyeloverblik's own "no data yet" result
+                return next(iter(days.values()))
+            return TimeSeries(404, None, None, "No day in the last 8 days yet.")
+
+        latest = max(dates)
+        day = days[latest]
+        self._day_partial_hours = cut_at_last_measured_hour(day, measured.get(latest))
+        return day
+
     @Throttle(MIN_TIME_BETWEEN_UPDATES)
     def update_energy(self):
         _LOGGER.debug("Fetching energy data from Eloverblik")
 
         try: 
-            day_data = self._get_latest_complete_day()
+            day_data = self._get_latest_day_including_partial()
             if day_data.status == 200:
                 self._day_data = day_data
             else:

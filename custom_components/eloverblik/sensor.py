@@ -88,6 +88,11 @@ class EloverblikEnergy(Entity):
         attributes['Metering date'] = self._data_date
         attributes['metering_date'] = self._data_date
 
+        partial = self._data.get_partial_hours()
+        if partial is not None:
+            attributes['hours_measured'] = partial
+            attributes['incomplete_day'] = True
+
         return attributes
 
     @property
