@@ -20,9 +20,12 @@ _LOGGER = logging.getLogger(__name__)
 
 DEFAULT_TIMEOUT = 30
 
+# 429 (rate limit) and 503 (DataHub busy) are left to the caller on purpose:
+# Energinet asks for at least a minute before the call is repeated, which no
+# in-process retry can honour.
 retry_strategy = Retry(
     total=3,
-    status_forcelist=[429, 500, 502, 503, 504],
+    status_forcelist=[500, 502, 504],
     allowed_methods=["GET", "POST"],
     backoff_factor=2,
     backoff_jitter=1.0,

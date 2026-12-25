@@ -23,6 +23,13 @@ PLATFORMS = ["sensor"]
 
 MIN_TIME_BETWEEN_UPDATES = timedelta(minutes=60)
 
+# Energinet asks callers not to keep requesting long periods: "Kald ikke flere
+# gange på data for længere perioder". The monthly series only changes once a
+# day, so fetch it daily instead of every hour, and look at a short window when
+# hunting for the latest day.
+YEAR_UPDATE_INTERVAL = timedelta(hours=24)
+LATEST_DAY_WINDOW = timedelta(days=4)
+
 # Eloverblik can return a day before all its hours are measured: the missing
 # hours come with quality A02 ("not available") or A05 ("incomplete") and
 # quantity 0, and pyeloverblik drops the quality. Used as they are, those zeros
@@ -101,6 +108,7 @@ class HassEloverblik:
         self._day_data = None
         self._day_partial_hours = None
         self._year_data = None
+        self._year_fetched = None
         self._tariff_data = None
         self._meter_reading_data = None
 
@@ -223,7 +231,7 @@ class HassEloverblik:
         not reach the sensors or the long term statistics.
         """
         raw_data = self._client.get_time_series(self._metering_point,
-                                                from_date=datetime.now()-timedelta(days=8),
+                                                from_date=datetime.now()-LATEST_DAY_WINDOW,
                                                 to_date=datetime.now())
         if raw_data.status != 200:
             return TimeSeries(raw_data.status, None, None, raw_data.body)
@@ -237,7 +245,7 @@ class HassEloverblik:
             if days:
                 # pyeloverblik's own "no data yet" result
                 return next(iter(days.values()))
-            return TimeSeries(404, None, None, "No day in the last 8 days yet.")
+            return TimeSeries(404, None, None, f"No day in the last {LATEST_DAY_WINDOW.days} days yet.")
 
         latest = max(dates)
         day = days[latest]
@@ -248,18 +256,26 @@ class HassEloverblik:
     def update_energy(self):
         _LOGGER.debug("Fetching energy data from Eloverblik")
 
-        try: 
+        try:
             day_data = self._get_latest_day_including_partial()
             if day_data.status == 200:
                 self._day_data = day_data
+            elif day_data.status == 404:
+                # Eloverblik has not published the day yet. Keep what we have and
+                # try again on the next update; data arrives 1-3 days late.
+                _LOGGER.debug(f"No day published by Eloverblik yet: {day_data.detailed_status}")
             else:
-                _LOGGER.warn(f"Error from eloverblik when getting day data: {day_data.status} - {day_data.detailed_status}")
+                _LOGGER.warning(f"Error from eloverblik when getting day data: {day_data.status} - {day_data.detailed_status}")
 
-            year_data = self._client.get_per_month(self._metering_point)
-            if year_data.status == 200:
-                self._year_data = year_data
-            else:
-                _LOGGER.warn(f"Error from eloverblik when getting year data: {year_data.status} - {year_data.detailed_status}")
+            if self._year_fetched is None or datetime.now() - self._year_fetched >= YEAR_UPDATE_INTERVAL:
+                year_data = self._client.get_per_month(self._metering_point)
+                if year_data.status == 200:
+                    self._year_data = year_data
+                    self._year_fetched = datetime.now()
+                elif year_data.status == 404:
+                    _LOGGER.debug(f"No monthly data published by Eloverblik yet: {year_data.detailed_status}")
+                else:
+                    _LOGGER.warning(f"Error from eloverblik when getting year data: {year_data.status} - {year_data.detailed_status}")
         except requests.exceptions.HTTPError as he:
             message = None
             if he.response.status_code == 401:
